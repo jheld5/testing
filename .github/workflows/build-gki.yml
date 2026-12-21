@@ -51,7 +51,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     steps:
       - name: Check out build scripts
         uses: actions/checkout@v4
@@ -143,6 +143,7 @@ jobs:
 
       - name: Build Image
         id: build
+        timeout-minutes: 210
         env:
           KBUILD_BUILD_USER: build-user
           KBUILD_BUILD_HOST: build-host
@@ -182,7 +183,7 @@ jobs:
           } > build-manifest.txt
 
       - name: Save ccache
-        if: always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure')
+        if: always()
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
