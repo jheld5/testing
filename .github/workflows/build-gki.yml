@@ -1,0 +1,200 @@
+name: Build GKI kernel
+run-name: Build GKI ${{ inputs.kernel_branch }} (${{ inputs.include_ksu && 'KSU' || 'no-KSU' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: Kernel common branch
+        required: true
+        default: android16-6.12
+        type: string
+      common_rev:
+        description: Common kernel commit or branch
+        required: false
+        default: f9211ef4472fbebd7b5676947356400b4bc39f0c
+        type: string
+      vd_rev:
+        description: Device tree commit or branch
+        required: false
+        default: 7b6c9a1ff7d77be3968eb305530a7f354d09a2a6
+        type: string
+      ksu_rev:
+        description: KernelSU revision
+        required: false
+        default: 419f6772d3a9f6c592f7135ebb19e477b6ff904b
+        type: string
+      ksu_setup_sha256:
+        description: KernelSU setup script SHA-256
+        required: false
+        default: 7bacc8eb765e43f00bc751c41d72e727ba8dcbf22b9cdfad5849ebbcc8af0c1e
+        type: string
+      include_ksu:
+        description: Include KernelSU
+        required: true
+        default: true
+        type: boolean
+      enable_btf:
+        description: Enable DWARF4 + BTF (required for Android 17 QPR2+ NetBpfLoad)
+        required: true
+        default: true
+        type: boolean
+      localversion:
+        description: Kernel local version suffix
+        required: true
+        default: -android16-6-g4f69fc7b210c-ab16167562-4k
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out build scripts
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          if ! sudo apt-get install -y clang-19 lld-19 llvm-19; then
+            sudo apt-get install -y clang-18 lld-18 llvm-18 || sudo apt-get install -y clang lld llvm
+          fi
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev python3 cpio zstd lz4 git curl libdw-dev zlib1g-dev pkg-config cmake ninja-build ccache
+          if [ "${{ inputs.enable_btf }}" = "true" ]; then
+            git clone --recurse-submodules --depth 1 --branch v1.29 https://github.com/acmel/dwarves.git "$RUNNER_TEMP/dwarves"
+            cmake -S "$RUNNER_TEMP/dwarves" -B "$RUNNER_TEMP/dwarves/build" -GNinja -DCMAKE_BUILD_TYPE=Release -DLIBBPF_EMBEDDED=ON -D__LIB=lib -DCMAKE_INSTALL_PREFIX=/usr/local
+            ninja -C "$RUNNER_TEMP/dwarves/build" -j"$(nproc)"
+            sudo ninja -C "$RUNNER_TEMP/dwarves/build" install
+            sudo ldconfig
+            pahole --version | grep -q '^v1\.29' || { printf 'Expected pahole v1.29, got: %s\n' "$(pahole --version)" >&2; exit 1; }
+          fi
+
+      - name: Clone kernel sources
+        env:
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          COMMON_REV: ${{ inputs.common_rev }}
+          VD_REV: ${{ inputs.vd_rev }}
+        run: |
+          checkout_source() {
+            url="$1"; revision="$2"; destination="$3"
+            git init "$destination"
+            git -C "$destination" fetch --depth 1 "$url" "$revision"
+            git -C "$destination" checkout --detach FETCH_HEAD
+          }
+          checkout_source https://android.googlesource.com/kernel/common "$COMMON_REV" "$GITHUB_WORKSPACE/common"
+          checkout_source https://android.googlesource.com/kernel/common-modules/virtual-device "$VD_REV" "$GITHUB_WORKSPACE/virtual-device"
+
+      - name: Prepare kernel configuration and sources
+        env:
+          INCLUDE_KSU: ${{ inputs.include_ksu }}
+          ENABLE_BTF: ${{ inputs.enable_btf }}
+          KSU_REV: ${{ inputs.ksu_rev }}
+          KSU_SETUP_SHA256: ${{ inputs.ksu_setup_sha256 }}
+          LOCALVERSION: ${{ inputs.localversion }}
+        working-directory: common
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/scripts/gki/patch_kernel.sh"
+          mkdir -p "$RUNNER_TEMP/llvm-bin"
+          if command -v clang-19 >/dev/null 2>&1; then
+            LLVM_VER=19
+          elif command -v clang-18 >/dev/null 2>&1; then
+            LLVM_VER=18
+          else
+            LLVM_VER="$(clang --version | sed -n '1s/.*version \([0-9][0-9]*\).*/\1/p')"
+          fi
+          test -n "$LLVM_VER"
+          echo "LLVM_VER=$LLVM_VER" >> "$GITHUB_ENV"
+          for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf; do
+            if command -v "$tool-$LLVM_VER" >/dev/null 2>&1; then
+              target="$tool-$LLVM_VER"
+            else
+              target="$tool"
+            fi
+            ln -sf "$(command -v "$target")" "$RUNNER_TEMP/llvm-bin/$tool"
+          done
+          export PATH="$RUNNER_TEMP/llvm-bin:$PATH"
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+          scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/scripts/gki/armer.fragment"
+          if [ "$ENABLE_BTF" != "true" ]; then
+            scripts/config --file .config --disable DEBUG_INFO_BTF --disable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 --enable DEBUG_INFO_NONE
+          fi
+          scripts/config --file .config --set-str LOCALVERSION "$LOCALVERSION"
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          required_symbols="CONFIG_HW_RANDOM_VIRTIO CONFIG_RFKILL CONFIG_CFG80211 CONFIG_MAC80211 CONFIG_MAC80211_HWSIM CONFIG_VIRT_WIFI CONFIG_GOLDFISH_PIPE CONFIG_GOLDFISH_ADDRESS_SPACE CONFIG_GOLDFISH_SYNC CONFIG_BATTERY_GOLDFISH CONFIG_DRM_VIRTIO_GPU CONFIG_VIRTIO_BLK CONFIG_VIRTIO_VSOCKETS CONFIG_VIRTIO_BALLOON CONFIG_DMABUF_HEAPS_SYSTEM CONFIG_SND_VIRTIO CONFIG_SW_SYNC CONFIG_ASHMEM CONFIG_ARM64_SVE CONFIG_EROFS_FS_ZIP_DEFLATE CONFIG_EROFS_FS_ZIP_LZMA CONFIG_NF_TABLES CONFIG_HZ_100 CONFIG_PREEMPT_VOLUNTARY"
+          if [ "$ENABLE_BTF" = "true" ]; then
+            required_symbols="$required_symbols CONFIG_DEBUG_INFO_BTF"
+          fi
+          for symbol in $required_symbols; do
+            grep -Fqx "$symbol=y" .config || { printf 'Required built-in symbol missing: %s=y\n' "$symbol" >&2; exit 1; }
+          done
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: gki-ccache-${{ inputs.kernel_branch }}-${{ inputs.common_rev }}-btf_${{ inputs.enable_btf }}-${{ hashFiles('scripts/gki/armer.fragment') }}-${{ github.run_id }}
+          restore-keys: |
+            gki-ccache-${{ inputs.kernel_branch }}-${{ inputs.common_rev }}-btf_${{ inputs.enable_btf }}-${{ hashFiles('scripts/gki/armer.fragment') }}-
+            gki-ccache-${{ inputs.kernel_branch }}-${{ inputs.common_rev }}-btf_${{ inputs.enable_btf }}-
+
+      - name: Build Image
+        id: build
+        env:
+          KBUILD_BUILD_USER: build-user
+          KBUILD_BUILD_HOST: build-host
+        working-directory: common
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/llvm-bin:$PATH"
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE/common"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_MAXSIZE=5G
+          export CCACHE_SLOPPINESS=time_macros,file_macro,include_file_mtime,include_file_ctime
+          ccache --zero-stats
+          make() { command make CC="ccache clang" "$@"; }
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION="" KBUILD_BUILD_USER=build-user KBUILD_BUILD_HOST=build-host fs/proc/cmdline.o fs/proc/base.o fs/proc/proc_tty.o fs/proc/consoles.o fs/statfs.o fs/xattr.o fs/namespace.o fs/namei.o fs/readdir.o fs/open.o fs/stat.o fs/exec.o fs/ioctl.o fs/proc/task_mmu.o fs/proc_namespace.o fs/char_dev.o fs/filesystems.o block/genhd.o drivers/android/binder.o drivers/char/misc.o drivers/char/hw_random/core.o drivers/base/core.o drivers/rtc/sysfs.o drivers/virtio/virtio.o drivers/input/input.o drivers/input/evdev.o drivers/gpu/drm/virtio/virtgpu_display.o kernel/armer_vfs_rules.o kernel/armer_pixel_hw.o kernel/resource.o kernel/printk/printk.o kernel/sys.o kernel/irq/proc.o net/socket.o net/core/rtnetlink.o net/core/net-procfs.o net/core/dev_ioctl.o net/vmw_vsock/af_vsock.o net/wireless/sysfs.o net/ethtool/ioctl.o arch/arm64/kernel/cpuinfo.o arch/arm64/kernel/proton-pack.o arch/arm64/kernel/traps.o security/selinux/ss/policydb.o drivers/platform/goldfish/ drivers/net/wireless/virtual/virt_wifi.o drivers/staging/android/ashmem.o mm/shmem.o
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION="" KBUILD_BUILD_USER=build-user KBUILD_BUILD_HOST=build-host Image
+          ccache --show-stats
+          image=arch/arm64/boot/Image
+          printf 'Image size: '
+          stat -c '%s bytes' "$image"
+          strings "$image" | grep -m1 'Linux version'
+          device_tree=$(find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -type d -name 'virt*' -print -quit)
+          test -n "$device_tree"
+          device_tree_commit=$(git -C "$device_tree" rev-parse HEAD)
+          common_commit=$(git -C "$GITHUB_WORKSPACE/common" rev-parse HEAD)
+          ksu_dir=$(find . -mindepth 1 -maxdepth 2 -type d -iname '*kernelsu*' -print -quit)
+          if [ -n "$ksu_dir" ] && git -C "$ksu_dir" rev-parse --show-toplevel >/dev/null 2>&1; then
+            ksu_commit=$(git -C "$ksu_dir" rev-parse HEAD)
+          else
+            ksu_commit=absent
+          fi
+          {
+            printf 'common_commit=%s\n' "$common_commit"
+            printf 'device_tree_commit=%s\n' "$device_tree_commit"
+            printf 'kernelsu_commit=%s\n' "$ksu_commit"
+            sha256sum "$image"
+          } > build-manifest.txt
+
+      - name: Save ccache
+        if: always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure')
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: gki-ccache-${{ inputs.kernel_branch }}-${{ inputs.common_rev }}-btf_${{ inputs.enable_btf }}-${{ hashFiles('scripts/gki/armer.fragment') }}-${{ github.run_id }}
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gki-arm64-${{ github.run_id }}
+          path: |
+            common/arch/arm64/boot/Image
+            common/.config
+            common/build-manifest.txt
+          include-hidden-files: true
+          if-no-files-found: error
