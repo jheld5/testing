@@ -267,10 +267,10 @@ else
             goldfish_sync) symbol=GOLDFISH_SYNC ;;
         esac
         make_entry="obj-\$(CONFIG_${symbol}) += ${driver}.o"
-        grep -Fqx "$make_entry" "$goldfish_dir/Makefile" || printf '%s\n' "$make_entry" >> "$goldfish_dir/Makefile"
+        grep -Fqx -- "$make_entry" "$goldfish_dir/Makefile" || printf '%s\n' "$make_entry" >> "$goldfish_dir/Makefile"
     done
     include_flags='ccflags-y += -I$(src) -I$(src)/uapi'
-    grep -Fqx "$include_flags" "$goldfish_dir/Makefile" || printf '%s\n' "$include_flags" >> "$goldfish_dir/Makefile"
+    grep -Fqx -- "$include_flags" "$goldfish_dir/Makefile" || printf '%s\n' "$include_flags" >> "$goldfish_dir/Makefile"
 fi
 
 python3 - "$kernel_root/fs/namei.c" "$kernel_root/fs/readdir.c" <<'PY'
@@ -870,6 +870,8 @@ header = r'''#ifndef _LINUX_ARMER_VFS_RULES_H
 #define PR_ARMER_VFS_RULE 0x41524d01
 #define PR_ARMER_TRACE 0x41524d02
 
+#define ARMER_RULE_STR 192
+
 #define ARMER_TRACE_SET_UID 1
 #define ARMER_TRACE_GET_UID 2
 #define ARMER_TRACE_CLEAR 3
@@ -891,8 +893,8 @@ static inline bool armer_trace_enabled(void)
 {
 	return unlikely(atomic_read(&armer_trace_uid) > 0);
 }
-const char *armer_vfs_rewrite_link(const char *link);
-const char *armer_vfs_rewrite_map(const char *path);
+bool armer_vfs_rewrite_link(const char *link, char *out, size_t out_sz);
+bool armer_vfs_rewrite_map(const char *path, char *out, size_t out_sz);
 long armer_vfs_prctl(unsigned long arg2, unsigned long arg3);
 long armer_trace_prctl(unsigned long arg2, unsigned long arg3, unsigned long arg4);
 void armer_trace_path(const char *op, int dfd, const char *path, bool hidden);
@@ -936,7 +938,6 @@ implementation = r'''#include <linux/armer_vfs_rules.h>
 #include <linux/un.h>
 
 #define ARMER_MAX_RULES 1024
-#define ARMER_RULE_STR 192
 
 enum { ARMER_RULE_PATH = 1, ARMER_RULE_PREFIX = 2, ARMER_RULE_SUBSTR = 3, ARMER_RULE_DIRENT = 4, ARMER_RULE_DIRENT_SUBSTR = 5, ARMER_RULE_READLINK = 6, ARMER_RULE_MAP = 7, ARMER_RULE_REDIRECT = 8, ARMER_RULE_REDIRECT_PREFIX = 9, ARMER_RULE_READDIR_ONLY = 10 };
 
@@ -982,7 +983,10 @@ static char armer_trace_ring[262144];
 static size_t armer_trace_head;
 static size_t armer_trace_tail;
 static size_t armer_trace_len;
+static u64 armer_trace_gen;
+static u64 armer_trace_tail_seq;
 static DEFINE_SPINLOCK(armer_trace_lock);
+static DEFINE_MUTEX(armer_trace_read_lock);
 
 static inline void armer_ascii_mask(const char *s, size_t len, u64 *lo, u64 *hi)
 {
@@ -1013,25 +1017,31 @@ static void armer_trace_push(const char *line, size_t n)
 	size_t i;
 
 	spin_lock_irqsave(&armer_trace_lock, flags);
+	if (!armer_trace_should_log()) {
+		spin_unlock_irqrestore(&armer_trace_lock, flags);
+		return;
+	}
 	for (i = 0; i < n; i++) {
 		armer_trace_ring[armer_trace_head] = line[i];
 		armer_trace_head = (armer_trace_head + 1) % sizeof(armer_trace_ring);
-		if (armer_trace_len == sizeof(armer_trace_ring))
+		if (armer_trace_len == sizeof(armer_trace_ring)) {
 			armer_trace_tail = (armer_trace_tail + 1) % sizeof(armer_trace_ring);
-		else
+			armer_trace_tail_seq++;
+		} else {
 			armer_trace_len++;
+		}
 	}
 	spin_unlock_irqrestore(&armer_trace_lock, flags);
 }
 
-static void armer_trace_emit(char *line, int count)
+static void armer_trace_emit(char *line, size_t cap, int count)
 {
-	if (count < 0)
+	if (count < 0 || !cap)
 		return;
-	if (count >= 319)
-		count = 318;
+	if ((size_t)count >= cap)
+		count = (int)(cap - 1);
 	line[count++] = '\n';
-	armer_trace_push(line, count);
+	armer_trace_push(line, (size_t)count);
 }
 
 void armer_trace_path(const char *op, int dfd, const char *path, bool hidden)
@@ -1043,7 +1053,7 @@ void armer_trace_path(const char *op, int dfd, const char *path, bool hidden)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=%s dfd=%d res=%s path=%s",
 			  current->pid, current->comm, op, dfd, hidden ? "HIDE" : "PASS", path ?: "");
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_readlink(const char *target, bool spoofed)
@@ -1055,7 +1065,7 @@ void armer_trace_readlink(const char *target, bool spoofed)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=readlink res=%s target=%s",
 			  current->pid, current->comm, spoofed ? "SPOOF" : "PASS", target ?: "");
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_dirent(const char *name, int namlen)
@@ -1067,7 +1077,7 @@ void armer_trace_dirent(const char *name, int namlen)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=dirent res=HIDE name=%.*s",
 			  current->pid, current->comm, max(namlen, 0), name ?: "");
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_prctl_call(int option, unsigned long arg2)
@@ -1079,7 +1089,7 @@ void armer_trace_prctl_call(int option, unsigned long arg2)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=prctl opt=0x%x arg2=0x%lx",
 			  current->pid, current->comm, option, arg2);
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_netlink(const char *ifname, bool hidden)
@@ -1091,7 +1101,7 @@ void armer_trace_netlink(const char *ifname, bool hidden)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=netlink res=%s if=%s",
 			  current->pid, current->comm, hidden ? "HIDE" : "PASS", ifname ?: "");
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_simple(const char *op)
@@ -1103,7 +1113,7 @@ void armer_trace_simple(const char *op)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=%s",
 			  current->pid, current->comm, op ?: "");
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_kv(const char *op, const char *key, const char *val)
@@ -1115,7 +1125,7 @@ void armer_trace_kv(const char *op, const char *key, const char *val)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=%s %s=%s",
 			  current->pid, current->comm, op ?: "", key ?: "k", val ?: "");
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_statfs(unsigned long magic, const char *path)
@@ -1127,7 +1137,7 @@ void armer_trace_statfs(unsigned long magic, const char *path)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=statfs magic=0x%lx path=%s",
 			  current->pid, current->comm, magic, path ?: "");
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_ioctl(unsigned int fd, unsigned int cmd)
@@ -1139,7 +1149,7 @@ void armer_trace_ioctl(unsigned int fd, unsigned int cmd)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=ioctl fd=%u cmd=0x%x",
 			  current->pid, current->comm, fd, cmd);
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_connect(const struct sockaddr *sa, int addrlen)
@@ -1181,7 +1191,7 @@ void armer_trace_connect(const struct sockaddr *sa, int addrlen)
 	} else {
 		return;
 	}
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_exec(const char *path, const char *args)
@@ -1203,7 +1213,7 @@ void armer_trace_exec(const char *path, const char *args)
 	clean[i] = '\0';
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=exec path=%s args=%s",
 			  current->pid, current->comm, path ?: "", clean);
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_binder(u32 code, const void __user *ubuf, size_t data_size)
@@ -1251,7 +1261,7 @@ void armer_trace_binder(u32 code, const void __user *ubuf, size_t data_size)
 		return;
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=binder code=%u iface=%s",
 			  current->pid, current->comm, code, iface);
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 void armer_trace_mrs(u32 sysreg, u64 val)
@@ -1289,13 +1299,14 @@ void armer_trace_mrs(u32 sysreg, u64 val)
 	}
 	count = scnprintf(line, sizeof(line), "pid=%d comm=%.16s op=mrs reg=%s val=0x%llx",
 			  current->pid, current->comm, rname, (unsigned long long)val);
-	armer_trace_emit(line, count);
+	armer_trace_emit(line, sizeof(line), count);
 }
 
 long armer_trace_prctl(unsigned long cmd, unsigned long arg3, unsigned long arg4)
 {
 	unsigned long flags;
 	size_t want, got, first;
+	u64 gen, tail_seq;
 	char *tmp;
 	int uid;
 
@@ -1306,40 +1317,71 @@ long armer_trace_prctl(unsigned long cmd, unsigned long arg3, unsigned long arg4
 		if (arg3 > INT_MAX)
 			return -EINVAL;
 		uid = (int)arg3;
-		atomic_set(&armer_trace_uid, uid);
+		spin_lock_irqsave(&armer_trace_lock, flags);
 		if (uid > 0) {
-			spin_lock_irqsave(&armer_trace_lock, flags);
-			armer_trace_head = armer_trace_tail = armer_trace_len = 0;
-			spin_unlock_irqrestore(&armer_trace_lock, flags);
+			armer_trace_head = 0;
+			armer_trace_tail = 0;
+			armer_trace_len = 0;
+			armer_trace_gen++;
 		}
+		atomic_set(&armer_trace_uid, uid);
+		spin_unlock_irqrestore(&armer_trace_lock, flags);
 		return 0;
 	case ARMER_TRACE_GET_UID:
 		return atomic_read(&armer_trace_uid);
 	case ARMER_TRACE_CLEAR:
 		spin_lock_irqsave(&armer_trace_lock, flags);
-		armer_trace_head = armer_trace_tail = armer_trace_len = 0;
+		armer_trace_head = 0;
+		armer_trace_tail = 0;
+		armer_trace_len = 0;
+		armer_trace_gen++;
 		spin_unlock_irqrestore(&armer_trace_lock, flags);
 		return 0;
 	case ARMER_TRACE_READ:
 		if (!arg3 || !arg4)
 			return -EINVAL;
 		want = min_t(size_t, arg4, 16384);
+		if (!access_ok((void __user *)arg3, want))
+			return -EFAULT;
 		tmp = kmalloc(want, GFP_KERNEL);
 		if (!tmp)
 			return -ENOMEM;
+		if (mutex_lock_interruptible(&armer_trace_read_lock)) {
+			kfree(tmp);
+			return -ERESTARTSYS;
+		}
 		spin_lock_irqsave(&armer_trace_lock, flags);
+		gen = armer_trace_gen;
+		tail_seq = armer_trace_tail_seq;
 		got = min(want, armer_trace_len);
 		first = min(got, sizeof(armer_trace_ring) - armer_trace_tail);
 		memcpy(tmp, armer_trace_ring + armer_trace_tail, first);
 		if (got > first)
 			memcpy(tmp + first, armer_trace_ring, got - first);
-		armer_trace_tail = (armer_trace_tail + got) % sizeof(armer_trace_ring);
-		armer_trace_len -= got;
 		spin_unlock_irqrestore(&armer_trace_lock, flags);
-		if (copy_to_user((void __user *)arg3, tmp, got)) {
+		if (got > 0 && copy_to_user((void __user *)arg3, tmp, got)) {
+			mutex_unlock(&armer_trace_read_lock);
 			kfree(tmp);
 			return -EFAULT;
 		}
+		if (got > 0) {
+			spin_lock_irqsave(&armer_trace_lock, flags);
+			if (armer_trace_gen == gen) {
+				u64 overwritten = armer_trace_tail_seq - tail_seq;
+
+				if (overwritten < got) {
+					size_t advance = min_t(size_t, (size_t)(got - overwritten),
+							       armer_trace_len);
+
+					armer_trace_tail = (armer_trace_tail + advance) %
+							   sizeof(armer_trace_ring);
+					armer_trace_len -= advance;
+					armer_trace_tail_seq += advance;
+				}
+			}
+			spin_unlock_irqrestore(&armer_trace_lock, flags);
+		}
+		mutex_unlock(&armer_trace_read_lock);
 		kfree(tmp);
 		return got;
 	default:
@@ -1385,16 +1427,18 @@ static int armer_vfs_apply_line(const char *line)
 		spin_unlock_irqrestore(&armer_rule_lock, flags);
 		synchronize_rcu();
 		spin_lock_irqsave(&armer_rule_lock, flags);
-		memset(armer_path_c1_mask, 0, sizeof(armer_path_c1_mask));
+		for (len = 0; len < ARRAY_SIZE(armer_path_c1_mask); len++) {
+			WRITE_ONCE(armer_path_c1_mask[len], 0);
+			WRITE_ONCE(armer_dirent_c0_mask[len], 0);
+			WRITE_ONCE(armer_readdir_only_c0_mask[len], 0);
+			WRITE_ONCE(armer_redir_c1_mask[len], 0);
+		}
 		WRITE_ONCE(armer_path_nonroot_count, 0);
 		WRITE_ONCE(armer_path_nonroot_or_substr, 0);
 		WRITE_ONCE(armer_dirent_len_mask, 0);
 		WRITE_ONCE(armer_dirent_long_count, 0);
-		memset(armer_dirent_c0_mask, 0, sizeof(armer_dirent_c0_mask));
 		WRITE_ONCE(armer_readdir_only_len_mask, 0);
 		WRITE_ONCE(armer_readdir_only_long_count, 0);
-		memset(armer_readdir_only_c0_mask, 0, sizeof(armer_readdir_only_c0_mask));
-		memset(armer_redir_c1_mask, 0, sizeof(armer_redir_c1_mask));
 		spin_unlock_irqrestore(&armer_rule_lock, flags);
 		mutex_unlock(&armer_rule_update_lock);
 		return 0;
@@ -1527,7 +1571,7 @@ bool armer_vfs_match_path(const char *path)
 {
 	unsigned int i, count;
 	unsigned int sc;
-	unsigned char c1;
+	unsigned char c1 = 0;
 	bool try_path;
 	bool matched = false;
 
@@ -1550,7 +1594,7 @@ bool armer_vfs_match_path(const char *path)
 		for (i = 0; i < count; i++) {
 			struct armer_vfs_rule *r = &armer_rules[armer_path_idx[i]];
 
-			if (path[0] == '/' && r->a[0] == '/' && r->a[1] != c1)
+			if (path[0] == '/' && r->a[0] == '/' && (unsigned char)r->a[1] != c1)
 				continue;
 			if (r->kind == ARMER_RULE_PATH ? !strcmp(path, r->a) :
 			    !strncmp(path, r->a, r->a_len)) {
@@ -1659,46 +1703,52 @@ bool armer_vfs_match_readdir_only(const char *name, int namlen)
 	return matched;
 }
 
-const char *armer_vfs_rewrite_link(const char *link)
+bool armer_vfs_rewrite_link(const char *link, char *out, size_t out_sz)
 {
 	unsigned int i, count;
-	const char *rewritten = NULL;
+	bool matched = false;
 
-	if (!link)
-		return NULL;
+	if (!link || !out || !out_sz || !smp_load_acquire(&armer_rule_count))
+		return false;
 	rcu_read_lock();
 	count = smp_load_acquire(&armer_rule_count);
 	for (i = 0; i < count; i++) {
 		struct armer_vfs_rule *r = &armer_rules[i];
 
-		if (r->kind == ARMER_RULE_READLINK && strstr(link, r->a)) {
-			rewritten = r->b;
+		if (r->kind == ARMER_RULE_READLINK && strstr(link, r->a) &&
+		    r->b_len < out_sz) {
+			memcpy(out, r->b, r->b_len);
+			out[r->b_len] = '\0';
+			matched = true;
 			break;
 		}
 	}
 	rcu_read_unlock();
-	return rewritten;
+	return matched;
 }
 
-const char *armer_vfs_rewrite_map(const char *path)
+bool armer_vfs_rewrite_map(const char *path, char *out, size_t out_sz)
 {
 	unsigned int i, count;
-	const char *rewritten = NULL;
+	bool matched = false;
 
-	if (!path)
-		return NULL;
+	if (!path || !out || !out_sz || !smp_load_acquire(&armer_rule_count))
+		return false;
 	rcu_read_lock();
 	count = smp_load_acquire(&armer_rule_count);
 	for (i = 0; i < count; i++) {
 		struct armer_vfs_rule *r = &armer_rules[i];
 
-		if (r->kind == ARMER_RULE_MAP && strstr(path, r->a)) {
-			rewritten = r->b;
+		if (r->kind == ARMER_RULE_MAP && strstr(path, r->a) &&
+		    r->b_len < out_sz) {
+			memcpy(out, r->b, r->b_len);
+			out[r->b_len] = '\0';
+			matched = true;
 			break;
 		}
 	}
 	rcu_read_unlock();
-	return rewritten;
+	return matched;
 }
 
 noinline struct filename *armer_vfs_redirect_filename(const char *path)
@@ -1836,10 +1886,20 @@ static int __init armer_vfs_rules_init(void)
 late_initcall(armer_vfs_rules_init);
 '''
 
-if header_path.exists() and header_path.read_text() != header:
-    raise SystemExit(f"Unexpected existing file: {header_path}")
-if source_path.exists() and source_path.read_text() != implementation:
-    raise SystemExit(f"Unexpected existing file: {source_path}")
+if header_path.exists():
+    existing_header = header_path.read_text()
+    if existing_header != header and (
+        "_LINUX_ARMER_VFS_RULES_H" not in existing_header
+        or "PR_ARMER_VFS_RULE" not in existing_header
+    ):
+        raise SystemExit(f"Unexpected existing file: {header_path}")
+if source_path.exists():
+    existing_source = source_path.read_text()
+    if existing_source != implementation and (
+        "#include <linux/armer_vfs_rules.h>" not in existing_source
+        or "armer_vfs_match_path" not in existing_source
+    ):
+        raise SystemExit(f"Unexpected existing file: {source_path}")
 header_path.parent.mkdir(parents=True, exist_ok=True)
 source_path.parent.mkdir(parents=True, exist_ok=True)
 header_path.write_text(header)
@@ -1867,13 +1927,26 @@ namei = namei_path.read_text()
 ensure_include(namei_path)
 namei = namei_path.read_text()
 readlink_anchor = '\tif (current_uid().val >= 10000 && link && strstr(link, "mac80211_hwsim"))'
-readlink_buf_decl = '\n\tconst char *orig_link = link;\n\tchar armer_unredir[384];'
-if "char armer_unredir[384];" not in namei:
+readlink_buf_decl = '\n\tconst char *orig_link = link;\n\tchar armer_unredir[384];\n\tchar armer_rewritten[ARMER_RULE_STR];'
+if "char armer_rewritten[ARMER_RULE_STR];" not in namei:
+    prev_buf_decl = '\n\tconst char *orig_link = link;\n\tchar armer_unredir[384];'
     orig_link_decl = '\n\tconst char *orig_link = link;'
-    if namei.count(orig_link_decl) != 1:
+    if namei.count(prev_buf_decl) == 1:
+        namei = namei.replace(prev_buf_decl, readlink_buf_decl, 1)
+    elif namei.count(orig_link_decl) == 1:
+        namei = namei.replace(orig_link_decl, readlink_buf_decl, 1)
+    else:
         raise SystemExit("Could not locate orig_link declaration in readlink_copy")
-    namei = namei.replace(orig_link_decl, readlink_buf_decl, 1)
 readlink_new = '''\tif (current_uid().val >= 10000 && link) {
+\t\tif (unlikely(READ_ONCE(armer_redir_rule_count)) &&
+\t\t    armer_vfs_unredirect_link(link, armer_unredir, sizeof(armer_unredir)))
+\t\t\tlink = armer_unredir;
+\t\tif (armer_vfs_rewrite_link(link, armer_rewritten, sizeof(armer_rewritten)))
+\t\t\tlink = armer_rewritten;
+\t}
+''' + readlink_anchor
+if "armer_vfs_rewrite_link(link, armer_rewritten" not in namei:
+    prev_rewrite = '''\tif (current_uid().val >= 10000 && link) {
 \t\tconst char *rewritten;
 
 \t\tif (unlikely(READ_ONCE(armer_redir_rule_count)) &&
@@ -1884,7 +1957,6 @@ readlink_new = '''\tif (current_uid().val >= 10000 && link) {
 \t\t\tlink = rewritten;
 \t}
 ''' + readlink_anchor
-if "armer_vfs_unredirect_link(link" not in namei:
     old_rewrite = '''\tif (current_uid().val >= 10000 && link) {
 \t\tconst char *rewritten = armer_vfs_rewrite_link(link);
 
@@ -1892,7 +1964,9 @@ if "armer_vfs_unredirect_link(link" not in namei:
 \t\t\tlink = rewritten;
 \t}
 ''' + readlink_anchor
-    if old_rewrite in namei:
+    if prev_rewrite in namei:
+        namei = namei.replace(prev_rewrite, readlink_new, 1)
+    elif old_rewrite in namei:
         namei = namei.replace(old_rewrite, readlink_new, 1)
     elif namei.count(readlink_anchor) == 1:
         namei = namei.replace(readlink_anchor, readlink_new, 1)
@@ -2034,9 +2108,9 @@ PY
 platform_kconfig="$kernel_root/drivers/platform/Kconfig"
 platform_makefile="$kernel_root/drivers/platform/Makefile"
 touch "$platform_kconfig" "$platform_makefile"
-grep -Fqx 'source "drivers/platform/goldfish/Kconfig"' "$platform_kconfig" || \
+grep -Fqx -- 'source "drivers/platform/goldfish/Kconfig"' "$platform_kconfig" || \
     printf '\nsource "drivers/platform/goldfish/Kconfig"\n' >> "$platform_kconfig"
-grep -Fqx 'obj-$(CONFIG_GOLDFISH) += goldfish/' "$platform_makefile" || \
+grep -Fqx -- 'obj-$(CONFIG_GOLDFISH) += goldfish/' "$platform_makefile" || \
     printf 'obj-$(CONFIG_GOLDFISH) += goldfish/\n' >> "$platform_makefile"
 
 python3 - "$kernel_root/fs/proc/cmdline.c" <<'PY'
@@ -2525,29 +2599,65 @@ static DEFINE_PER_CPU(unsigned int, armer_cpu_freq);
 static int armer_cpufreq_init(struct cpufreq_policy *policy)
 {
 	struct cpufreq_frequency_table *table;
+	unsigned int ncpus = num_possible_cpus();
+	unsigned int start, end, cpu;
 
-	if (num_possible_cpus() >= 8) {
-		if (policy->cpu < 4)
+	if (ncpus >= 8) {
+		if (policy->cpu < 4) {
 			table = armer_little_freqs;
-		else if (policy->cpu < 7)
+			start = 0;
+			end = 4;
+		} else if (policy->cpu < 7) {
 			table = armer_mid_freqs;
-		else
+			start = 4;
+			end = 7;
+		} else {
 			table = armer_big_freqs;
-	} else if (num_possible_cpus() >= 2 && policy->cpu < num_possible_cpus() / 2) {
+			start = 7;
+			end = ncpus;
+		}
+	} else if (ncpus == 4) {
+		if (policy->cpu < 2) {
+			table = armer_little_freqs;
+			start = 0;
+			end = 2;
+		} else if (policy->cpu == 2) {
+			table = armer_mid_freqs;
+			start = 2;
+			end = 3;
+		} else {
+			table = armer_big_freqs;
+			start = 3;
+			end = 4;
+		}
+	} else if (ncpus >= 2 && policy->cpu < ncpus / 2) {
 		table = armer_little_freqs;
+		start = 0;
+		end = ncpus / 2;
 	} else {
 		table = armer_big_freqs;
+		start = ncpus >= 2 ? ncpus / 2 : 0;
+		end = ncpus;
+	}
+	for (cpu = start; cpu < end; cpu++) {
+		if (cpu_possible(cpu)) {
+			cpumask_set_cpu(cpu, policy->cpus);
+			per_cpu(armer_cpu_freq, cpu) = table[3].frequency;
+		}
 	}
 	policy->freq_table = table;
 	policy->cpuinfo.transition_latency = 50000;
-	per_cpu(armer_cpu_freq, policy->cpu) = table[3].frequency;
 	return 0;
 }
 
 static int armer_cpufreq_target_index(struct cpufreq_policy *policy,
 				      unsigned int index)
 {
-	per_cpu(armer_cpu_freq, policy->cpu) = policy->freq_table[index].frequency;
+	unsigned int cpu;
+	unsigned int freq = policy->freq_table[index].frequency;
+
+	for_each_cpu(cpu, policy->cpus)
+		per_cpu(armer_cpu_freq, cpu) = freq;
 	return 0;
 }
 
@@ -2688,6 +2798,19 @@ if call not in body:
     path_arg = "&file->f_path"
 wrapped = f'''if (current_uid().val >= 10000) {{
 		char armer_pathbuf[256];
+		char armer_rep[ARMER_RULE_STR];
+		char *armer_p = d_path({path_arg}, armer_pathbuf, sizeof(armer_pathbuf));
+
+		if (!IS_ERR(armer_p) &&
+		    armer_vfs_rewrite_map(armer_p, armer_rep, sizeof(armer_rep)))
+			seq_puts(m, armer_rep);
+		else
+			{call}
+	}} else {{
+		{call}
+	}}'''
+prev_wrapped = f'''if (current_uid().val >= 10000) {{
+		char armer_pathbuf[256];
 		char *armer_p = d_path({path_arg}, armer_pathbuf, sizeof(armer_pathbuf));
 		const char *armer_rep = NULL;
 
@@ -2701,15 +2824,31 @@ wrapped = f'''if (current_uid().val >= 10000) {{
 		{call}
 	}}'''
 if wrapped not in body:
-    if body.count(call) != 1:
+    if prev_wrapped in body:
+        body = body.replace(prev_wrapped, wrapped, 1)
+    elif body.count(call) == 1:
+        body = body.replace(call, wrapped, 1)
+    else:
         raise SystemExit("Could not locate supported path call in show_map_vma")
-    body = body.replace(call, wrapped, 1)
     src = src[:start] + body + src[end:]
 if "static int show_numa_map(" in src:
     start, end = function_span(src, "show_numa_map")
     body = src[start:end]
     numa_call = 'seq_path(m, file_user_path(file), "\\n\\t= ");'
     numa_wrapped = f'''if (current_uid().val >= 10000) {{
+		char armer_pathbuf[256];
+		char armer_rep[ARMER_RULE_STR];
+		char *armer_p = d_path(file_user_path(file), armer_pathbuf, sizeof(armer_pathbuf));
+
+		if (!IS_ERR(armer_p) &&
+		    armer_vfs_rewrite_map(armer_p, armer_rep, sizeof(armer_rep)))
+			seq_puts(m, armer_rep);
+		else
+			{numa_call}
+	}} else {{
+		{numa_call}
+	}}'''
+    prev_numa_wrapped = f'''if (current_uid().val >= 10000) {{
 		char armer_pathbuf[256];
 		char *armer_p = d_path(file_user_path(file), armer_pathbuf, sizeof(armer_pathbuf));
 		const char *armer_rep = NULL;
@@ -2723,9 +2862,13 @@ if "static int show_numa_map(" in src:
 	}} else {{
 		{numa_call}
 	}}'''
-    if numa_wrapped not in body and body.count(numa_call) == 1:
-        body = body.replace(numa_call, numa_wrapped, 1)
-        src = src[:start] + body + src[end:]
+    if numa_wrapped not in body:
+        if prev_numa_wrapped in body:
+            body = body.replace(prev_numa_wrapped, numa_wrapped, 1)
+            src = src[:start] + body + src[end:]
+        elif body.count(numa_call) == 1:
+            body = body.replace(numa_call, numa_wrapped, 1)
+            src = src[:start] + body + src[end:]
 mmu.write_text(src)
 
 # Give the primary display connector its panel bus name.
@@ -2924,6 +3067,50 @@ if "armer_format_bdev_name(" not in body:
     src = src[:start] + body + src[end:]
 genhd.write_text(src)
 
+# Hide cellular Ethernet ARP/neighbor entries for rmnet* from app UIDs (>= 10000);
+# stock cellular interfaces use raw-IP/NOARP and do not populate ARP or ip neigh.
+arp_c = root / "net/ipv4/arp.c"
+if arp_c.exists():
+    src = include(arp_c.read_text(), ("cred.h", "uidgid.h", "string.h"), arp_c)
+    start, end = function_span(src, "arp_format_neigh_entry")
+    body = src[start:end]
+    if 'strncmp(dev->name, "rmnet", 5)' not in body:
+        arp_old = "\tstruct net_device *dev = n->dev;\n\tint hatype = dev->type;\n"
+        arp_new = (
+            "\tstruct net_device *dev = n->dev;\n"
+            "\tint hatype = dev->type;\n\n"
+            '\tif (current_uid().val >= 10000 && dev && !strncmp(dev->name, "rmnet", 5))\n'
+            "\t\treturn;\n"
+        )
+        if body.count(arp_old) != 1:
+            raise SystemExit("Could not locate dev init in arp_format_neigh_entry")
+        body = body.replace(arp_old, arp_new, 1)
+        src = src[:start] + body + src[end:]
+    arp_c.write_text(src)
+
+neigh_c = root / "net/core/neighbour.c"
+if neigh_c.exists():
+    src = include(neigh_c.read_text(), ("cred.h", "uidgid.h", "string.h"), neigh_c)
+    for fn_name in ("neigh_dump_table", "pneigh_dump_table"):
+        start, end = function_span(src, fn_name)
+        body = src[start:end]
+        if 'strncmp(n->dev->name, "rmnet", 5)' not in body:
+            nd_old = (
+                "\t\t\tif (neigh_ifindex_filtered(n->dev, filter->dev_idx) ||\n"
+                "\t\t\t    neigh_master_filtered(n->dev, filter->master_idx))\n"
+                "\t\t\t\tgoto next;\n"
+            )
+            nd_new = (
+                nd_old
+                + '\t\t\tif (current_uid().val >= 10000 && n->dev && !strncmp(n->dev->name, "rmnet", 5))\n'
+                + "\t\t\t\tgoto next;\n"
+            )
+            if body.count(nd_old) != 1:
+                raise SystemExit(f"Could not locate filter check in {fn_name}")
+            body = body.replace(nd_old, nd_new, 1)
+            src = src[:start] + body + src[end:]
+    neigh_c.write_text(src)
+
 # Mount source naming and /tmp mount filtering.
 ns = root / "fs/proc_namespace.c"
 src = include(ns.read_text(), ("cred.h", "uidgid.h", "string.h", "dcache.h", "magic.h"), ns)
@@ -3064,9 +3251,9 @@ pbase = root / "fs/proc/base.c"
 src = include(pbase.read_text(), ("armer_vfs_rules.h", "cred.h", "uidgid.h", "string.h"), pbase)
 start, end = function_span(src, "do_proc_readlink")
 body = src[start:end]
-if "armer_vfs_unredirect_link(" not in body:
+if "armer_vfs_rewrite_map(pathname, armer_rep" not in body:
     old_len = "\tlen = tmp + PATH_MAX - 1 - pathname;"
-    new_len = '''\tlen = tmp + PATH_MAX - 1 - pathname;
+    prev_len = '''\tlen = tmp + PATH_MAX - 1 - pathname;
 \tif (current_uid().val >= 10000) {
 \t\tchar armer_unredir[384];
 \t\tconst char *armer_rep;
@@ -3084,9 +3271,29 @@ if "armer_vfs_unredirect_link(" not in body:
 \t\t\tlen = (int)strlen(pathname);
 \t\t}
 \t}'''
-    if body.count(old_len) != 1:
+    new_len = '''\tlen = tmp + PATH_MAX - 1 - pathname;
+\tif (current_uid().val >= 10000) {
+\t\tchar armer_unredir[384];
+\t\tchar armer_rep[ARMER_RULE_STR];
+
+\t\tif (unlikely(READ_ONCE(armer_redir_rule_count)) &&
+\t\t    armer_vfs_unredirect_link(pathname, armer_unredir, sizeof(armer_unredir))) {
+\t\t\tstrscpy(tmp, armer_unredir, PATH_MAX);
+\t\t\tpathname = tmp;
+\t\t\tlen = (int)strlen(pathname);
+\t\t}
+\t\tif (armer_vfs_rewrite_map(pathname, armer_rep, sizeof(armer_rep))) {
+\t\t\tstrscpy(tmp, armer_rep, PATH_MAX);
+\t\t\tpathname = tmp;
+\t\t\tlen = (int)strlen(pathname);
+\t\t}
+\t}'''
+    if prev_len in body:
+        body = body.replace(prev_len, new_len, 1)
+    elif body.count(old_len) == 1:
+        body = body.replace(old_len, new_len, 1)
+    else:
         raise SystemExit("Could not locate len calculation in do_proc_readlink")
-    body = body.replace(old_len, new_len, 1)
     src = src[:start] + body + src[end:]
 pbase.write_text(src)
 
@@ -3990,6 +4197,7 @@ struct ashmem_range {
 	size_t pgstart;
 	size_t pgend;
 	unsigned int purged;
+	bool reclaiming;
 };
 
 /* Protects areas, their unpinned ranges and the global reclaim list. */
@@ -4047,13 +4255,13 @@ static inline bool range_before_page(struct ashmem_range *range,
 static inline void lru_add(struct ashmem_range *range)
 {
 	list_add_tail(&range->lru, &ashmem_lru_list);
-	lru_count += range_size(range);
+	WRITE_ONCE(lru_count, lru_count + range_size(range));
 }
 
 static inline void lru_del(struct ashmem_range *range)
 {
 	list_del(&range->lru);
-	lru_count -= range_size(range);
+	WRITE_ONCE(lru_count, lru_count - range_size(range));
 }
 
 static void range_alloc(struct ashmem_area *asma,
@@ -4068,6 +4276,7 @@ static void range_alloc(struct ashmem_area *asma,
 	range->pgstart = start;
 	range->pgend = end;
 	range->purged = purged;
+	range->reclaiming = false;
 
 	list_add_tail(&range->unpinned, &prev_range->unpinned);
 
@@ -4092,7 +4301,7 @@ static inline void range_shrink(struct ashmem_range *range,
 	range->pgend = end;
 
 	if (range_on_lru(range))
-		lru_count -= pre - range_size(range);
+		WRITE_ONCE(lru_count, lru_count - (pre - range_size(range)));
 }
 
 static int ashmem_open(struct inode *inode, struct file *file)
@@ -4121,7 +4330,14 @@ static int ashmem_release(struct inode *ignored, struct file *file)
 	struct ashmem_area *asma = file->private_data;
 	struct ashmem_range *range, *next;
 
-	mutex_lock(&ashmem_mutex);
+	for (;;) {
+		mutex_lock(&ashmem_mutex);
+		if (!atomic_read(&ashmem_shrink_inflight))
+			break;
+		mutex_unlock(&ashmem_mutex);
+		wait_event(ashmem_shrink_wait,
+			   !atomic_read(&ashmem_shrink_inflight));
+	}
 	list_for_each_entry_safe(range, next, &asma->unpinned_list, unpinned)
 		range_del(range);
 	mutex_unlock(&ashmem_mutex);
@@ -4136,6 +4352,7 @@ static int ashmem_release(struct inode *ignored, struct file *file)
 static ssize_t ashmem_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 {
 	struct ashmem_area *asma = iocb->ki_filp->private_data;
+	struct file *backing;
 	ssize_t ret = 0;
 
 	mutex_lock(&ashmem_mutex);
@@ -4149,12 +4366,14 @@ static ssize_t ashmem_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 		goto out_unlock;
 	}
 
-	/* Once installed, the backing file is held until ashmem_release(). */
+	/*
+	 * Once installed, the backing file is held until ashmem_release().
+	 * Do NOT overwrite asma->file->f_pos: positional pread()/preadv()
+	 * passes a private iocb->ki_pos and must not clobber the fd offset.
+	 */
+	backing = asma->file;
 	mutex_unlock(&ashmem_mutex);
-	ret = vfs_iter_read(asma->file, iter, &iocb->ki_pos, 0);
-	mutex_lock(&ashmem_mutex);
-	if (ret > 0)
-		asma->file->f_pos = iocb->ki_pos;
+	return vfs_iter_read(backing, iter, &iocb->ki_pos, 0);
 out_unlock:
 	mutex_unlock(&ashmem_mutex);
 	return ret;
@@ -4163,6 +4382,8 @@ out_unlock:
 static loff_t ashmem_llseek(struct file *file, loff_t offset, int origin)
 {
 	struct ashmem_area *asma = file->private_data;
+	struct file *backing;
+	loff_t size;
 	loff_t ret;
 
 	mutex_lock(&ashmem_mutex);
@@ -4177,15 +4398,18 @@ static loff_t ashmem_llseek(struct file *file, loff_t offset, int origin)
 		return -EBADF;
 	}
 
+	backing = asma->file;
 	mutex_unlock(&ashmem_mutex);
 
-	ret = vfs_llseek(asma->file, offset, origin);
-	if (ret < 0)
+	if (origin == SEEK_DATA || origin == SEEK_HOLE) {
+		ret = vfs_llseek(backing, offset, origin);
+		if (ret >= 0)
+			file->f_pos = ret;
 		return ret;
+	}
 
-	/* Keep the ashmem fd position in sync with the backing file. */
-	file->f_pos = asma->file->f_pos;
-	return ret;
+	size = i_size_read(file_inode(backing));
+	return fixed_size_llseek(file, offset, origin, size);
 }
 
 static inline vm_flags_t calc_vm_may_flags(unsigned long prot)
@@ -4279,40 +4503,114 @@ out:
 
 /* Reclaim the least recently unpinned ranges, accounting in pages. */
 static unsigned long
+ashmem_purge_lru(unsigned long nr_to_scan, bool trylock,
+		 bool *contended, bool *interrupted)
+{
+	unsigned long scanned = 0;
+	unsigned long freed = 0;
+
+	*contended = false;
+	*interrupted = false;
+
+	if (trylock) {
+		if (!mutex_trylock(&ashmem_mutex)) {
+			*contended = true;
+			return 0;
+		}
+	} else if (mutex_lock_interruptible(&ashmem_mutex)) {
+		*interrupted = true;
+		return 0;
+	}
+
+	while (scanned < nr_to_scan && !list_empty(&ashmem_lru_list)) {
+		struct ashmem_range *range =
+			list_first_entry(&ashmem_lru_list, typeof(*range), lru);
+		loff_t start = ((loff_t)range->pgstart) << PAGE_SHIFT;
+		loff_t end = ((loff_t)(range->pgend + 1)) << PAGE_SHIFT;
+		unsigned long size = range_size(range);
+		struct file *f = range->asma->file;
+		int err;
+
+		if (scanned <= ULONG_MAX - size)
+			scanned += size;
+		else
+			scanned = ULONG_MAX;
+
+		if (!f || !f->f_op || !f->f_op->fallocate) {
+			range->purged = ASHMEM_WAS_PURGED;
+			lru_del(range);
+			continue;
+		}
+
+		get_file(f);
+		atomic_inc(&ashmem_shrink_inflight);
+		range->reclaiming = true;
+		range->purged = ASHMEM_WAS_PURGED;
+		lru_del(range);
+
+		mutex_unlock(&ashmem_mutex);
+		err = f->f_op->fallocate(f,
+					 FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+					 start, end - start);
+		fput(f);
+
+		if (err) {
+			/*
+			 * Reclaim failed: restore ASHMEM_NOT_PURGED and return
+			 * range to the LRU BEFORE clearing ashmem_shrink_inflight
+			 * so pin/release waiters observe consistent state.
+			 */
+			mutex_lock(&ashmem_mutex);
+			range->reclaiming = false;
+			range->purged = ASHMEM_NOT_PURGED;
+			lru_add(range);
+			mutex_unlock(&ashmem_mutex);
+			if (atomic_dec_and_test(&ashmem_shrink_inflight))
+				wake_up_all(&ashmem_shrink_wait);
+			return freed;
+		}
+
+		WRITE_ONCE(range->reclaiming, false);
+		if (atomic_dec_and_test(&ashmem_shrink_inflight))
+			wake_up_all(&ashmem_shrink_wait);
+
+		if (freed <= (ULONG_MAX - 1) - size)
+			freed += size;
+		else
+			freed = ULONG_MAX - 1;
+
+		if (scanned >= nr_to_scan)
+			return freed;
+
+		if (trylock) {
+			if (!mutex_trylock(&ashmem_mutex)) {
+				*contended = true;
+				return freed;
+			}
+		} else if (mutex_lock_interruptible(&ashmem_mutex)) {
+			*interrupted = true;
+			return freed;
+		}
+	}
+	mutex_unlock(&ashmem_mutex);
+	return freed;
+}
+
+static unsigned long
 ashmem_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 {
-	unsigned long freed = 0;
+	bool contended = false;
+	bool interrupted = false;
+	unsigned long freed;
 
 	if (!(sc->gfp_mask & __GFP_FS))
 		return SHRINK_STOP;
 
-	if (!mutex_trylock(&ashmem_mutex))
+	freed = ashmem_purge_lru(sc->nr_to_scan, true, &contended, &interrupted);
+	if (contended && !freed)
 		return SHRINK_STOP;
-
-	while (freed < sc->nr_to_scan && !list_empty(&ashmem_lru_list)) {
-		struct ashmem_range *range =
-			list_first_entry(&ashmem_lru_list, typeof(*range), lru);
-		loff_t start = range->pgstart * PAGE_SIZE;
-		loff_t end = (range->pgend + 1) * PAGE_SIZE;
-		struct file *f = range->asma->file;
-
-		get_file(f);
-		atomic_inc(&ashmem_shrink_inflight);
-		range->purged = ASHMEM_WAS_PURGED;
-		lru_del(range);
-
-		freed += range_size(range);
-		mutex_unlock(&ashmem_mutex);
-		f->f_op->fallocate(f,
-				   FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-				   start, end - start);
-		fput(f);
-		if (atomic_dec_and_test(&ashmem_shrink_inflight))
-			wake_up_all(&ashmem_shrink_wait);
-		if (freed >= sc->nr_to_scan || !mutex_trylock(&ashmem_mutex))
-			return freed;
-	}
-	mutex_unlock(&ashmem_mutex);
+	if (freed == SHRINK_STOP)
+		freed--;
 	return freed;
 }
 
@@ -4328,15 +4626,19 @@ static int set_prot_mask(struct ashmem_area *asma, unsigned long prot)
 
 	mutex_lock(&ashmem_mutex);
 
+	/*
+	 * Does the application expect PROT_READ to imply PROT_EXEC?
+	 * Never allow READ_IMPLIES_EXEC to re-add PROT_EXEC once dropped.
+	 */
+	if ((prot & PROT_READ) && (current->personality & READ_IMPLIES_EXEC) &&
+	    (asma->prot_mask & PROT_EXEC))
+		prot |= PROT_EXEC;
+
 	/* the user can only remove, not add, protection bits */
 	if ((asma->prot_mask & prot) != prot) {
 		ret = -EINVAL;
 		goto out;
 	}
-
-	/* does the application expect PROT_READ to imply PROT_EXEC? */
-	if ((prot & PROT_READ) && (current->personality & READ_IMPLIES_EXEC))
-		prot |= PROT_EXEC;
 
 	asma->prot_mask = prot;
 
@@ -4425,36 +4727,110 @@ static int ashmem_pin(struct ashmem_area *asma, size_t pgstart, size_t pgend,
 }
 
 /*
- * ashmem_unpin - unpin the given range of pages. Returns zero on success.
+ * Count how many disjoint ASHMEM_NOT_PURGED segments will be needed to unpin
+ * [pgstart, pgend] without merging across existing ASHMEM_WAS_PURGED ranges.
  *
  * Caller must hold ashmem_mutex.
  */
-static int ashmem_unpin(struct ashmem_area *asma, size_t pgstart, size_t pgend,
-			struct ashmem_range **new_range)
+static size_t ashmem_unpin_segments_needed(struct ashmem_area *asma,
+					   size_t pgstart, size_t pgend)
+{
+	struct ashmem_range *iter;
+	size_t cur_start = pgstart, cur_end = pgend;
+	size_t needed = 0;
+	bool has_rem = true;
+
+	list_for_each_entry(iter, &asma->unpinned_list, unpinned) {
+		if (range_before_page(iter, cur_start))
+			break;
+		if (iter->purged != ASHMEM_WAS_PURGED)
+			continue;
+		if (!page_range_in_range(iter, cur_start, cur_end))
+			continue;
+		if (page_range_subsumed_by_range(iter, cur_start, cur_end)) {
+			has_rem = false;
+			break;
+		}
+		if (iter->pgend < cur_end)
+			needed++;
+		if (iter->pgstart <= cur_start) {
+			has_rem = false;
+			break;
+		}
+		cur_end = iter->pgstart - 1;
+	}
+	if (has_rem)
+		needed++;
+	return needed;
+}
+
+static void ashmem_unpin_not_purged_seg(struct ashmem_area *asma,
+					size_t pgstart, size_t pgend,
+					struct list_head *spare_ranges)
 {
 	struct ashmem_range *range = NULL, *iter, *next;
-	unsigned int purged = ASHMEM_NOT_PURGED;
+	struct ashmem_range *alloc;
 
-	/* Disjoint ranges are sorted, so each overlap can be merged in one pass. */
 	list_for_each_entry_safe(iter, next, &asma->unpinned_list, unpinned) {
-		/* short circuit: this is our insertion point */
 		if (range_before_page(iter, pgstart)) {
 			range = iter;
 			break;
 		}
-
+		if (iter->purged != ASHMEM_NOT_PURGED)
+			continue;
 		if (page_range_subsumed_by_range(iter, pgstart, pgend))
-			return 0;
+			return;
 		if (page_range_in_range(iter, pgstart, pgend)) {
 			pgstart = min(iter->pgstart, pgstart);
 			pgend = max(iter->pgend, pgend);
-			purged |= iter->purged;
 			range_del(iter);
 		}
 	}
 
 	range = list_prepare_entry(range, &asma->unpinned_list, unpinned);
-	range_alloc(asma, range, purged, pgstart, pgend, new_range);
+	alloc = list_first_entry(spare_ranges, struct ashmem_range, unpinned);
+	list_del_init(&alloc->unpinned);
+	range_alloc(asma, range, ASHMEM_NOT_PURGED, pgstart, pgend, &alloc);
+}
+
+/*
+ * ashmem_unpin - unpin the given range of pages, merging only with existing
+ * ranges that share the same ASHMEM_NOT_PURGED state so already-purged ranges
+ * never absorb live pages (and never lose LRU reclaimability).
+ *
+ * Caller must hold ashmem_mutex and provide enough pre-allocated entries in
+ * spare_ranges (verified via ashmem_unpin_segments_needed()).
+ */
+static int ashmem_unpin(struct ashmem_area *asma, size_t pgstart, size_t pgend,
+			struct list_head *spare_ranges)
+{
+	struct ashmem_range *iter, *next;
+	size_t cur_start = pgstart, cur_end = pgend;
+	bool has_rem = true;
+
+	list_for_each_entry_safe(iter, next, &asma->unpinned_list, unpinned) {
+		if (range_before_page(iter, cur_start))
+			break;
+		if (iter->purged != ASHMEM_WAS_PURGED)
+			continue;
+		if (!page_range_in_range(iter, cur_start, cur_end))
+			continue;
+		if (page_range_subsumed_by_range(iter, cur_start, cur_end)) {
+			has_rem = false;
+			break;
+		}
+		if (iter->pgend < cur_end)
+			ashmem_unpin_not_purged_seg(asma, iter->pgend + 1,
+						    cur_end, spare_ranges);
+		if (iter->pgstart <= cur_start) {
+			has_rem = false;
+			break;
+		}
+		cur_end = iter->pgstart - 1;
+	}
+	if (has_rem)
+		ashmem_unpin_not_purged_seg(asma, cur_start, cur_end,
+					    spare_ranges);
 	return 0;
 }
 
@@ -4482,52 +4858,105 @@ static int ashmem_get_pin_status(struct ashmem_area *asma, size_t pgstart,
 	return ret;
 }
 
+static void ashmem_free_spare_ranges(struct list_head *spare_ranges)
+{
+	struct ashmem_range *r, *tmp;
+
+	list_for_each_entry_safe(r, tmp, spare_ranges, unpinned) {
+		list_del(&r->unpinned);
+		kmem_cache_free(ashmem_range_cachep, r);
+	}
+}
+
 static int ashmem_pin_unpin(struct ashmem_area *asma, unsigned long cmd,
 			    void __user *p)
 {
 	struct ashmem_pin pin;
 	size_t aligned_size, pgstart, pgend;
+	size_t spare_count = 0;
 	int ret = -EINVAL;
 	struct ashmem_range *range = NULL;
+	LIST_HEAD(spare_ranges);
 
 	if (copy_from_user(&pin, p, sizeof(pin)))
 		return -EFAULT;
 
-	if (cmd == ASHMEM_PIN || cmd == ASHMEM_UNPIN) {
+	if (cmd == ASHMEM_PIN) {
 		range = kmem_cache_zalloc(ashmem_range_cachep, GFP_KERNEL);
 		if (!range)
 			return -ENOMEM;
+	} else if (cmd == ASHMEM_UNPIN) {
+		struct ashmem_range *r =
+			kmem_cache_zalloc(ashmem_range_cachep, GFP_KERNEL);
+		if (!r)
+			return -ENOMEM;
+		list_add(&r->unpinned, &spare_ranges);
+		spare_count = 1;
 	}
 
-	mutex_lock(&ashmem_mutex);
-	wait_event(ashmem_shrink_wait, !atomic_read(&ashmem_shrink_inflight));
+	for (;;) {
+		for (;;) {
+			mutex_lock(&ashmem_mutex);
+			if (!atomic_read(&ashmem_shrink_inflight))
+				break;
+			mutex_unlock(&ashmem_mutex);
+			if (wait_event_killable(ashmem_shrink_wait,
+						!atomic_read(&ashmem_shrink_inflight))) {
+				if (range)
+					kmem_cache_free(ashmem_range_cachep, range);
+				ashmem_free_spare_ranges(&spare_ranges);
+				return -EINTR;
+			}
+		}
 
-	if (!asma->file)
-		goto out_unlock;
+		if (!asma->file)
+			goto out_unlock;
 
-	aligned_size = PAGE_ALIGN(asma->size);
-	if (pin.offset > aligned_size)
-		goto out_unlock;
+		aligned_size = PAGE_ALIGN(asma->size);
+		if (pin.offset > aligned_size)
+			goto out_unlock;
 
-	/* A zero length covers the remainder, which must fit the 32-bit ABI. */
-	if (!pin.len && aligned_size - pin.offset > U32_MAX)
-		goto out_unlock;
-	if (!pin.len)
-		pin.len = aligned_size - pin.offset;
-	if (!pin.len || ((pin.offset | pin.len) & ~PAGE_MASK))
-		goto out_unlock;
-	if (U32_MAX - pin.offset < pin.len || pin.offset + pin.len > aligned_size)
-		goto out_unlock;
+		/* A zero length covers the remainder, which must fit the 32-bit ABI. */
+		if (!pin.len && aligned_size - pin.offset > U32_MAX)
+			goto out_unlock;
+		if (!pin.len)
+			pin.len = aligned_size - pin.offset;
+		if (!pin.len || ((pin.offset | pin.len) & ~PAGE_MASK))
+			goto out_unlock;
+		if (U32_MAX - pin.offset < pin.len || pin.offset + pin.len > aligned_size)
+			goto out_unlock;
 
-	pgstart = pin.offset / PAGE_SIZE;
-	pgend = pgstart + (pin.len / PAGE_SIZE) - 1;
+		pgstart = pin.offset / PAGE_SIZE;
+		pgend = pgstart + (pin.len / PAGE_SIZE) - 1;
+
+		if (cmd == ASHMEM_UNPIN) {
+			size_t needed = ashmem_unpin_segments_needed(asma, pgstart, pgend);
+
+			if (needed > spare_count) {
+				mutex_unlock(&ashmem_mutex);
+				while (spare_count < needed) {
+					struct ashmem_range *extra =
+						kmem_cache_zalloc(ashmem_range_cachep,
+								  GFP_KERNEL);
+					if (!extra) {
+						ashmem_free_spare_ranges(&spare_ranges);
+						return -ENOMEM;
+					}
+					list_add(&extra->unpinned, &spare_ranges);
+					spare_count++;
+				}
+				continue;
+			}
+		}
+		break;
+	}
 
 	switch (cmd) {
 	case ASHMEM_PIN:
 		ret = ashmem_pin(asma, pgstart, pgend, &range);
 		break;
 	case ASHMEM_UNPIN:
-		ret = ashmem_unpin(asma, pgstart, pgend, &range);
+		ret = ashmem_unpin(asma, pgstart, pgend, &spare_ranges);
 		break;
 	case ASHMEM_GET_PIN_STATUS:
 		ret = ashmem_get_pin_status(asma, pgstart, pgend);
@@ -4538,6 +4967,7 @@ out_unlock:
 	mutex_unlock(&ashmem_mutex);
 	if (range)
 		kmem_cache_free(ashmem_range_cachep, range);
+	ashmem_free_spare_ranges(&spare_ranges);
 
 	return ret;
 }
@@ -4596,12 +5026,17 @@ static long ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case ASHMEM_PURGE_ALL_CACHES:
 		ret = -EPERM;
 		if (capable(CAP_SYS_ADMIN)) {
-			struct shrink_control sc = {
-				.gfp_mask = GFP_KERNEL,
-				.nr_to_scan = LONG_MAX,
-			};
-			ret = ashmem_shrink_count(ashmem_shrinker, &sc);
-			ashmem_shrink_scan(ashmem_shrinker, &sc);
+			bool contended = false;
+			bool interrupted = false;
+			unsigned long purged;
+
+			purged = ashmem_purge_lru(ULONG_MAX, false,
+						  &contended, &interrupted);
+			if (interrupted && !purged)
+				ret = -EINTR;
+			else
+				ret = (long)min_t(unsigned long, purged,
+						  (unsigned long)LONG_MAX);
 		}
 		break;
 	case ASHMEM_GET_FILE_ID:
@@ -4896,11 +5331,20 @@ PY
 if [[ "${INCLUDE_KSU:-true}" == "true" ]]; then
     ksu_rev="${KSU_REV:-419f6772d3a9f6c592f7135ebb19e477b6ff904b}"
     ksu_setup_sha256="${KSU_SETUP_SHA256-7bacc8eb765e43f00bc751c41d72e727ba8dcbf22b9cdfad5849ebbcc8af0c1e}"
-    setup_script="$(mktemp)"
-    trap 'rm -f "$setup_script"' EXIT
-    curl -fLSs "https://raw.githubusercontent.com/tiann/KernelSU/${ksu_rev}/kernel/setup.sh" -o "$setup_script"
-    if [[ -n "$ksu_setup_sha256" ]]; then
-        printf '%s  %s\n' "$ksu_setup_sha256" "$setup_script" | sha256sum --check --status
+    if [[ ! "$ksu_rev" =~ ^[A-Za-z0-9._-]+$ || "$ksu_rev" == *..* ]]; then
+        printf 'Invalid KernelSU revision: %s\n' "$ksu_rev" >&2
+        exit 1
     fi
-    bash "$setup_script" "$ksu_rev"
+    if [[ -z "$ksu_setup_sha256" ]]; then
+        printf 'Missing KernelSU setup SHA-256 digest.\n' >&2
+        exit 1
+    fi
+    setup_script="$(mktemp)"
+    trap 'rm -f -- "$setup_script"' EXIT
+    curl -fLSs "https://raw.githubusercontent.com/tiann/KernelSU/${ksu_rev}/kernel/setup.sh" -o "$setup_script"
+    if ! printf '%s  %s\n' "$ksu_setup_sha256" "$setup_script" | sha256sum --check --status; then
+        printf 'KernelSU setup SHA-256 verification failed.\n' >&2
+        exit 1
+    fi
+    bash -- "$setup_script" "$ksu_rev"
 fi
