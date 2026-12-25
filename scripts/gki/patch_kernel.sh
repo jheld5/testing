@@ -2122,28 +2122,171 @@ path = Path(sys.argv[1])
 source = path.read_text()
 for header in ("errno.h", "slab.h"):
     source = re.sub(rf"^#include\s+<linux/{re.escape(header)}>\s*\n", "", source, flags=re.M)
-for header in ("cred.h", "uidgid.h"):
+for header in ("cred.h", "string.h", "uidgid.h"):
     include = f"#include <linux/{header}>\n"
     include_pattern = re.compile(rf"^#include\s+<linux/{re.escape(header)}>\s*$", re.M)
     if not include_pattern.search(source):
-        source = re.sub(
+        source, count = re.subn(
             r"(#include <linux/seq_file.h>\n)",
             lambda match: match.group(1) + include,
             source,
             count=1,
         )
-pattern = re.compile(r"static int cmdline_proc_show\(struct seq_file \*m, void \*v\)\s*\{.*?\n\}", re.S)
-replacement = r'''static int cmdline_proc_show(struct seq_file *m, void *v)
+        if count != 1:
+            raise SystemExit(f"Could not add {header} include to {path}")
+helper = r'''static bool armer_tok_has(const char *tok, size_t len, const char *needle)
 {
-    if (uid_eq(current_uid(), GLOBAL_ROOT_UID)) {
-        seq_puts(m, saved_command_line);
-        seq_putc(m, '\n');
-        return 0;
-    }
+	size_t nlen = strlen(needle);
+	size_t i, j;
 
-    seq_puts(m, "console=ttySAC0,115200n8 androidboot.console=ttySAC0 androidboot.hardware=tensor androidboot.verifiedbootstate=green androidboot.flash.locked=1 androidboot.veritymode=enforcing androidboot.vbmeta.device_state=locked androidboot.vbmeta.avb_version=1.2 androidboot.vbmeta.hash_alg=sha256 androidboot.vbmeta.size=6784 androidboot.vbmeta.digest=3f7c1a0da110857be30997f221bcefb8f0f687866fd41cfa56f0604357d4ca84 androidboot.serialno=39AD8C54833087EA androidboot.bootloader=stallion-1.0-13344233 androidboot.baseband=g5400q-142107-260410-B-15129873 androidboot.boot_devices=soc/1d84000.ufshc androidboot.dtbo_idx=0 androidboot.dtb_idx=0 androidboot.fstab_suffix=tensor loop.max_part=7 printk.devkmsg=on");
-    seq_putc(m, '\n');
-    return 0;
+	if (!nlen || len < nlen)
+		return false;
+	for (i = 0; i <= len - nlen; i++) {
+		for (j = 0; j < nlen; j++) {
+			unsigned char a = (unsigned char)tok[i + j];
+			unsigned char b = (unsigned char)needle[j];
+
+			if (a >= 'A' && a <= 'Z')
+				a = (unsigned char)(a + ('a' - 'A'));
+			if (b >= 'A' && b <= 'Z')
+				b = (unsigned char)(b + ('a' - 'A'));
+			if (a != b)
+				break;
+		}
+		if (j == nlen)
+			return true;
+	}
+	return false;
+}
+
+static bool armer_tok_prefix(const char *tok, size_t len, const char *prefix)
+{
+	size_t plen = strlen(prefix);
+
+	return len >= plen && !memcmp(tok, prefix, plen);
+}
+
+static bool armer_tok_eq(const char *tok, size_t len, const char *s)
+{
+	size_t slen = strlen(s);
+
+	return len == slen && !memcmp(tok, s, slen);
+}
+
+static bool armer_cmdline_skip_token(const char *tok, size_t len)
+{
+	return armer_tok_prefix(tok, len, "console=") ||
+	       armer_tok_prefix(tok, len, "earlycon=") ||
+	       armer_tok_prefix(tok, len, "loglevel=") ||
+	       armer_tok_prefix(tok, len, "printk.devkmsg=") ||
+	       armer_tok_prefix(tok, len, "audit=") ||
+	       armer_tok_prefix(tok, len, "kpti=") ||
+	       armer_tok_prefix(tok, len, "mitigations=") ||
+	       armer_tok_prefix(tok, len, "init_on_alloc=") ||
+	       armer_tok_eq(tok, len, "norandmaps") ||
+	       armer_tok_eq(tok, len, "nokaslr") ||
+	       armer_tok_prefix(tok, len, "selinux=") ||
+	       armer_tok_prefix(tok, len, "root=/dev/vd") ||
+	       armer_tok_prefix(tok, len, "rcupdate.rcu_expedited=") ||
+	       armer_tok_prefix(tok, len, "androidboot.console=") ||
+	       armer_tok_prefix(tok, len, "androidboot.logcat=") ||
+	       armer_tok_prefix(tok, len, "androidboot.init_rc=") ||
+	       armer_tok_prefix(tok, len, "androidboot.debug.") ||
+	       armer_tok_prefix(tok, len, "androidboot.hardware.gralloc=") ||
+	       armer_tok_prefix(tok, len, "androidboot.hardware.gltransport=") ||
+	       armer_tok_prefix(tok, len, "androidboot.hardware.hwcomposer") ||
+	       armer_tok_prefix(tok, len, "androidboot.hardware.egl=") ||
+	       armer_tok_prefix(tok, len, "androidboot.hardwareegl=") ||
+	       armer_tok_prefix(tok, len, "androidboot.hardware.vulkan=") ||
+	       armer_tok_prefix(tok, len, "androidboot.hardware.angle_") ||
+	       armer_tok_prefix(tok, len, "androidboot.opengles.version=") ||
+	       armer_tok_prefix(tok, len, "androidboot.qemu") ||
+	       armer_tok_eq(tok, len, "androidboot.selinux=permissive") ||
+	       armer_tok_has(tok, len, "virtio") ||
+	       armer_tok_has(tok, len, "goldfish") ||
+	       armer_tok_has(tok, len, "ranchu") ||
+	       armer_tok_has(tok, len, "armer") ||
+	       armer_tok_has(tok, len, "minigbm") ||
+	       armer_tok_has(tok, len, "qemu");
+}'''
+pattern = re.compile(
+    r"(?:static bool armer_tok_has\(.*?static bool armer_cmdline_skip_token\(.*?\n\}\s+)?"
+    r"static int cmdline_proc_show\(struct seq_file \*m, void \*v\)\s*\{.*?\n\}",
+    re.S,
+)
+replacement = helper + "\n\n" + r'''static int cmdline_proc_show(struct seq_file *m, void *v)
+{
+	const char *p;
+	bool has_hardware = false;
+	bool has_boot_devices = false;
+	bool has_avb_ver = false;
+	bool has_dtbo = false;
+	bool has_dtb = false;
+	bool has_loop_max_part = false;
+
+	if (uid_eq(current_uid(), GLOBAL_ROOT_UID)) {
+		seq_puts(m, saved_command_line);
+		seq_putc(m, '\n');
+		return 0;
+	}
+
+	seq_puts(m, "console=ttySAC0,115200n8 androidboot.console=ttySAC0");
+	p = saved_command_line;
+	while (p && *p) {
+		const char *tok;
+		size_t tlen;
+		bool in_quote = false;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (!*p)
+			break;
+		tok = p;
+		while (*p && (in_quote || (*p != ' ' && *p != '\t'))) {
+			if (*p == '"')
+				in_quote = !in_quote;
+			p++;
+		}
+		tlen = (size_t)(p - tok);
+		if (armer_tok_prefix(tok, tlen, "androidboot.boot_devices=")) {
+			if (!has_boot_devices) {
+				seq_puts(m, " androidboot.boot_devices=14700000.ufs");
+				has_boot_devices = true;
+			}
+			continue;
+		}
+		if (armer_cmdline_skip_token(tok, tlen))
+			continue;
+		if (armer_tok_prefix(tok, tlen, "androidboot.hardware=")) {
+			if (tlen > sizeof("androidboot.hardware=") - 1)
+				has_hardware = true;
+			else
+				continue;
+		} else if (armer_tok_prefix(tok, tlen, "androidboot.vbmeta.avb_version=")) {
+			has_avb_ver = true;
+		} else if (armer_tok_prefix(tok, tlen, "androidboot.dtbo_idx=")) {
+			has_dtbo = true;
+		} else if (armer_tok_prefix(tok, tlen, "androidboot.dtb_idx=")) {
+			has_dtb = true;
+		} else if (armer_tok_prefix(tok, tlen, "loop.max_part=")) {
+			has_loop_max_part = true;
+		}
+		seq_printf(m, " %.*s", (int)tlen, tok);
+	}
+	if (!has_hardware)
+		seq_puts(m, " androidboot.hardware=tensor");
+	if (!has_avb_ver)
+		seq_puts(m, " androidboot.vbmeta.avb_version=1.4");
+	if (!has_boot_devices)
+		seq_puts(m, " androidboot.boot_devices=14700000.ufs");
+	if (!has_dtbo)
+		seq_puts(m, " androidboot.dtbo_idx=0");
+	if (!has_dtb)
+		seq_puts(m, " androidboot.dtb_idx=0");
+	if (!has_loop_max_part)
+		seq_puts(m, " loop.max_part=7");
+	seq_putc(m, '\n');
+	return 0;
 }'''
 if replacement not in source:
     source, count = pattern.subn(lambda _: replacement, source, count=1)
